@@ -142,6 +142,9 @@ jobs:
           if ((Test-Path -LiteralPath 'Data\Felsoria') -and !(Test-Path -LiteralPath "$bin\Felsoria")) {
             Copy-Item -LiteralPath 'Data\Felsoria' -Destination (Join-Path $bin 'Felsoria') -Recurse -Force
           }
+          foreach ($required in 'worldserver.conf.dist', 'bnetserver.conf.dist', 'bnetserver.cert.pem', 'Felsoria\BotChat-V5.tsv', 'Felsoria\BotTexts-V3.tsv') {
+            if (!(Test-Path -LiteralPath (Join-Path $bin $required))) { throw "Build output missing: $required" }
+          }
           @'
           FELSORIA - CONFIGURACION RECOMENDADA (copiar en worldserver.conf / bnetserver.conf)
 
