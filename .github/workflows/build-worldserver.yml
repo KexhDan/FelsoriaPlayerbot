@@ -1,0 +1,191 @@
+name: Build Felsoria worldserver + SQL
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-worldserver:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: a4c1abee240c3a0222af08dd45bcd70b4acae33d
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare Boost 1.78.0 x64
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'boost_1_78_0.7z'
+          $boost = Join-Path $env:RUNNER_TEMP 'boost_1_78_0'
+          curl.exe --fail --location --retry 3 --output $archive https://archives.boost.io/release/1.78.0/source/boost_1_78_0.7z
+          if ($LASTEXITCODE -ne 0) { throw 'Boost download failed.' }
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '090cefea470bca990fa3f3ed793d865389426915b37a2a3258524a7258f0790c') {
+            throw 'Boost checksum mismatch.'
+          }
+          7z.exe x $archive "-o$env:RUNNER_TEMP" -y -bso0
+          if ($LASTEXITCODE -ne 0) { throw 'Boost extraction failed.' }
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio 2022 with MSVC was not found.' }
+          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+
+          Push-Location $boost
+          try {
+            cmd.exe /d /c bootstrap.bat
+            if ($LASTEXITCODE -ne 0) { throw 'Boost bootstrap failed.' }
+            .\b2.exe -j2 toolset=msvc-14.3 address-model=64 link=static runtime-link=shared threading=multi variant=release --layout=versioned --with-system --with-filesystem --with-thread --with-program_options --with-iostreams --with-regex stage
+            if ($LASTEXITCODE -ne 0) { throw 'Boost compilation failed.' }
+            Move-Item -LiteralPath '.\stage\lib' -Destination (Join-Path $env:RUNNER_TEMP 'Boost libraries')
+          } finally {
+            Pop-Location
+          }
+          "BOOST_ROOT=$boost" >> $env:GITHUB_ENV
+          "BOOST_LIBRARYDIR=$(Join-Path $env:RUNNER_TEMP 'Boost libraries')" >> $env:GITHUB_ENV
+
+      - name: Prepare MySQL 5.7.44 x64
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'felsoria-mysql-5.7.44-winx64.zip'
+          curl.exe --fail --location --retry 3 --output $archive https://cdn.mysql.com/archives/mysql-5.7/mysql-5.7.44-winx64.zip
+          if ($LASTEXITCODE -ne 0) { throw 'MySQL download failed.' }
+          7z.exe x $archive "-o$env:RUNNER_TEMP" -y -bso0 'mysql-5.7.44-winx64\bin\mysqld.exe' 'mysql-5.7.44-winx64\bin\mysql.exe' 'mysql-5.7.44-winx64\include\*' 'mysql-5.7.44-winx64\lib\*' 'mysql-5.7.44-winx64\share\*'
+          if ($LASTEXITCODE -ne 0) { throw 'MySQL extraction failed.' }
+          "MYSQL_ROOT=$(Join-Path $env:RUNNER_TEMP 'mysql-5.7.44-winx64')" >> $env:GITHUB_ENV
+
+      - name: Build OpenSSL 3.5.1 x64
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'openssl-3.5.1.tar.gz'
+          curl.exe --fail --location --retry 3 --output $archive https://github.com/openssl/openssl/releases/download/openssl-3.5.1/openssl-3.5.1.tar.gz
+          if ($LASTEXITCODE -ne 0) { throw 'OpenSSL download failed.' }
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '529043b15cffa5f36077a4d0af83f3de399807181d607441d734196d889b641f') {
+            throw 'OpenSSL checksum mismatch.'
+          }
+          tar.exe -xzf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw 'OpenSSL extraction failed.' }
+
+          $nasmArchive = Join-Path $env:RUNNER_TEMP 'nasm-2.16.03-win64.zip'
+          $nasmUrl = 'https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip'
+          curl.exe --fail --location --retry 3 --output $nasmArchive $nasmUrl
+          if ($LASTEXITCODE -ne 0) {
+            curl.exe --fail --location --retry 3 --output $nasmArchive https://vcpkg.github.io/assets/nasm/nasm-2.16.03-win64.zip
+            if ($LASTEXITCODE -ne 0) { throw 'NASM download failed.' }
+          }
+          if ((Get-FileHash -LiteralPath $nasmArchive -Algorithm SHA512).Hash -ne '22869ceb70ea0e6597fe06abe205b5d5dd66b41fe54dda73d338c488ba6ef13a39158f25b357616bf578752bb112869ef26ad897eb29352e85cf1ecc61a7c07a') {
+            throw 'NASM archive checksum mismatch.'
+          }
+          $nasmDir = Join-Path $env:RUNNER_TEMP 'nasm'
+          Expand-Archive -LiteralPath $nasmArchive -DestinationPath $nasmDir -Force
+          $nasm = Get-ChildItem -LiteralPath $nasmDir -Recurse -Filter nasm.exe -File | Select-Object -First 1
+          if (!$nasm) { throw 'NASM executable missing.' }
+          $env:Path = "$($nasm.DirectoryName);$env:Path"
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio 2022 with MSVC was not found.' }
+          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+
+          $sdk = Join-Path $env:RUNNER_TEMP 'openssl-3.5.1-sdk'
+          Push-Location (Join-Path $env:RUNNER_TEMP 'openssl-3.5.1')
+          try {
+            perl.exe Configure VC-WIN64A no-tests no-makedepend "--prefix=$sdk" "--openssldir=$sdk\ssl"
+            if ($LASTEXITCODE -ne 0) { throw 'OpenSSL configure failed.' }
+            nmake.exe
+            if ($LASTEXITCODE -ne 0) { throw 'OpenSSL build failed.' }
+            nmake.exe install_sw install_ssldirs
+            if ($LASTEXITCODE -ne 0) { throw 'OpenSSL install failed.' }
+          } finally {
+            Pop-Location
+          }
+          $version = & (Join-Path $sdk 'bin\openssl.exe') version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^OpenSSL 3\.5\.1\b') { throw "Unexpected OpenSSL version: $version" }
+          "OPENSSL_ROOT_DIR=$sdk" >> $env:GITHUB_ENV
+
+      - name: Configure Developer V2
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Content -LiteralPath 'src\server\bnetserver\bnetserver.cert.pem' -Value 'test public certificate'
+          Set-Content -LiteralPath 'src\server\bnetserver\bnetserver.key.pem' -Value 'test private key sentinel'
+          cmake --version
+          .\Build-Felsoria.ps1 -ConfigureOnly -InstallPrefix (Join-Path $env:RUNNER_TEMP 'felsoria-install')
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed.' }
+
+      - name: Compile worldserver and bnetserver
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          cmake --build --preset developer-v2 --target worldserver bnetserver --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+
+      - name: Package artifact
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = 'build\developer-v2\bin\RelWithDebInfo'
+          if (!(Test-Path -LiteralPath "$bin\worldserver.exe")) { throw 'worldserver.exe missing.' }
+          if (!(Test-Path -LiteralPath "$bin\bnetserver.exe")) { throw 'bnetserver.exe missing.' }
+          Copy-Item -LiteralPath (Join-Path $env:MYSQL_ROOT 'lib\libmysql.dll') -Destination $bin -Force
+          Copy-Item -LiteralPath (Join-Path $env:OPENSSL_ROOT_DIR 'bin\libssl-3-x64.dll') -Destination $bin -Force
+          Copy-Item -LiteralPath (Join-Path $env:OPENSSL_ROOT_DIR 'bin\libcrypto-3-x64.dll') -Destination $bin -Force
+          if ((Test-Path -LiteralPath 'Data\Felsoria') -and !(Test-Path -LiteralPath "$bin\Felsoria")) {
+            Copy-Item -LiteralPath 'Data\Felsoria' -Destination (Join-Path $bin 'Felsoria') -Recurse -Force
+          }
+          @'
+          FELSORIA - CONFIGURACION RECOMENDADA (copiar en worldserver.conf / bnetserver.conf)
+
+          DataDir = "C:/Kevin/Games/[7.3.5] SPP V2/SPP V2 Year 5 Repack/Data"
+          Game.Build.Version = 26972
+          RealmID = 1
+
+          LoginDatabaseInfo     = "127.0.0.1;3311;spp_user;123456;legion_auth"
+          WorldDatabaseInfo     = "127.0.0.1;3311;spp_user;123456;legion_world"
+          CharacterDatabaseInfo = "127.0.0.1;3311;spp_user;123456;legion_characters"
+          HotfixDatabaseInfo    = "127.0.0.1;3311;spp_user;123456;legion_hotfixes"
+
+          Certificados TLS: copiar los del SPP (Servers\bnetserver.cert.pem y bnetserver.key.pem)
+          sobre los que vienen en este artifact.
+
+          Si la BD del SPP da error de esquema, importar el artifact felsoria-sql.zip
+          en MySQL y usar auth / characters / world / hotfixes.
+          '@ | Set-Content -LiteralPath "$bin\INSTRUCCIONES.txt" -Encoding UTF8
+          Get-ChildItem -LiteralPath $bin -Filter '*.pdb' -Recurse | Remove-Item -Force
+          Compress-Archive -Path "$bin\*" -DestinationPath (Join-Path $env:RUNNER_TEMP 'felsoria-worldserver.zip') -CompressionLevel Optimal
+          Get-ChildItem -LiteralPath $bin | Select-Object Name, Length | Format-Table -AutoSize
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: felsoria-worldserver
+          path: ${{ runner.temp }}/felsoria-worldserver.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  download-sql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Download and verify Felsoria SQL base
+        run: |
+          set -euo pipefail
+          url="https://github.com/Felsoria/FelsoriaPlayerbot/releases/download/felsoria-v2/Felsoria-Developer-V2-SQL-a4c1abee240c.zip"
+          curl -fL --retry 5 --retry-delay 2 --output felsoria-sql.zip "$url"
+          echo "b365777fe9c62c6fad1b1f844205e9c9e67a1200219bd2ea909bb277f3c648f8  felsoria-sql.zip" | sha256sum -c -
+          ls -lh felsoria-sql.zip
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: felsoria-sql
+          path: felsoria-sql.zip
+          if-no-files-found: error
+          retention-days: 14
